@@ -60,11 +60,6 @@ constexpr auto          kRetryDelay       = std::chrono::seconds(1);
 // longer than the 5 s socket timeout, so a single missed frame never triggers a reconnect
 constexpr auto kFrameTimeout = std::chrono::seconds(10);
 
-void diag_timer_cb()
-{
-  updater->force_update();
-}
-
 void driver_diagnostics(diagnostic_updater::DiagnosticStatusWrapper& stat)
 {
   const bool connected = gConnected;
@@ -490,8 +485,6 @@ int main(int argc, char** argv)
                                               *updater,
                                               diagnostic_updater::FrequencyStatusParam(&min_freq, &max_freq),
                                               diagnostic_updater::TimeStampStatusParam()));
-
-  auto timer = gNode->create_wall_timer(std::chrono::seconds(1), &diag_timer_cb);
 
   // start receiver thread for camera images
   boost::thread rec_thr(boost::bind(&thr_receive_frame, pDataStream, pDataHandler));
