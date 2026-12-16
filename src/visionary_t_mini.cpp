@@ -12,7 +12,11 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <std_msgs/msg/byte_multi_array.hpp>
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <memory>
+#include <thread>
 
 #include <diagnostic_updater/diagnostic_updater.hpp>
 #include <diagnostic_updater/publisher.hpp>
@@ -39,6 +43,8 @@ std::shared_ptr<diagnostic_updater::TopicDiagnostic> gPubCameraInfo_freq, gPubPo
 
 std::string gFrameId;
 std::string gDeviceIdent;
+std::string gRemoteDeviceIp;
+
 bool        gEnableDepth, gEnableIntensity, gEnableStatemap, gEnablePoints;
 
 boost::mutex gDataMtx;
@@ -46,16 +52,25 @@ bool         gReceive = true;
 
 int gNumSubs = 0;
 
-void diag_timer_cb()
-{
-  updater->force_update();
-}
+std::atomic<bool> gConnected{false}; // written by the receive thread, read by diagnostics
+
+constexpr std::uint32_t kSessionTimeoutMs = 5000u;
+constexpr std::uint16_t kDataPort         = 2114u;
+constexpr auto          kRetryDelay       = std::chrono::seconds(1);
+// longer than the 5 s socket timeout, so a single missed frame never triggers a reconnect
+constexpr auto kFrameTimeout = std::chrono::seconds(10);
 
 void driver_diagnostics(diagnostic_updater::DiagnosticStatusWrapper& stat)
 {
-  stat.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "driver running");
+  const bool connected = gConnected;
+  if (connected)
+    stat.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "driver running");
+  else
+    stat.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, "no connection to camera");
   stat.add("frame_id", gFrameId);
-  stat.add("device_ident", gDeviceIdent);
+  // gDeviceIdent is written once, before gConnected becomes true for the first time
+  if (connected)
+    stat.add("device_ident", gDeviceIdent);
   stat.add("NumSubscribers_CameraInfo", gPubCameraInfo->get_subscription_count());
   stat.add("gEnablePoints", gEnablePoints);
   if (gEnablePoints)
@@ -261,15 +276,85 @@ void thr_publish_frame()
   gDataMtx.unlock();
 }
 
+void disconnectCamera(VisionaryDataStream& dataStream)
+{
+  gConnected = false;
+  gControl->stopAcquisition();
+  gControl->close();
+  dataStream.close();
+}
+
+// Opens control and data channel and starts the acquisition.
+// Returns nullptr on success, otherwise the step that failed.
+const char* openCamera(VisionaryDataStream& dataStream)
+{
+  // autoReconnect off: this node reconnects itself, the library's retry inside a command
+  // would leave a dangling control session if the camera is unreachable
+  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, gRemoteDeviceIp, kSessionTimeoutMs, false))
+    return "opening the control channel";
+  // Tell the device to send blob data on the data channel.
+  if (!gControl->getDataStreamConfig())
+    return "configuring the data stream";
+  // To be sure the acquisition is currently stopped.
+  gControl->stopAcquisition();
+  if (!dataStream.open(gRemoteDeviceIp.c_str(), kDataPort))
+    return "opening the data channel";
+  if (gDeviceIdent.empty())
+    gDeviceIdent = gControl->getDeviceIdent();
+  if (!gControl->startAcquisition())
+    return "starting the acquisition";
+  return nullptr;
+}
+
+bool connectCamera(VisionaryDataStream& dataStream)
+{
+  if (const char* failedStep = openCamera(dataStream))
+  {
+    RCLCPP_ERROR_THROTTLE(
+      gNode->get_logger(), *gNode->get_clock(), 30000, "Connecting to the camera failed while %s", failedStep);
+    disconnectCamera(dataStream); // clean up a partially opened connection
+    return false;
+  }
+  gConnected = true;
+  RCLCPP_INFO(gNode->get_logger(), "Connected with Visionary-T Mini");
+  return true;
+}
+
+// Connects to the camera, receives frames and reconnects if they stop.
 void thr_receive_frame(std::shared_ptr<VisionaryDataStream> pDataStream,
                        std::shared_ptr<VisionaryTMiniData>  pDataHandler)
 {
+  // steady_clock: must not jump when the system time is changed
+  auto lastFrameTime = std::chrono::steady_clock::now();
+
   while (gReceive)
   {
+    if (!gConnected)
+    {
+      if (!connectCamera(*pDataStream))
+      {
+        std::this_thread::sleep_for(kRetryDelay);
+        continue;
+      }
+      lastFrameTime = std::chrono::steady_clock::now();
+    }
+
     if (!pDataStream->getNextFrame())
     {
-      continue; // No valid frame received
+      if (std::chrono::steady_clock::now() - lastFrameTime > kFrameTimeout)
+      {
+        RCLCPP_WARN(gNode->get_logger(), "No frame for %ld s, reconnecting", kFrameTimeout.count());
+        disconnectCamera(*pDataStream);
+      }
+      else
+      {
+        // a closed socket fails immediately, do not spin on it
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      continue;
     }
+    lastFrameTime = std::chrono::steady_clock::now();
+
     if (gDataMtx.try_lock())
     {
       gDataHandler = pDataHandler;
@@ -279,6 +364,9 @@ void thr_receive_frame(std::shared_ptr<VisionaryDataStream> pDataStream,
     else
       RCLCPP_INFO(gNode->get_logger(), "skipping frame with number %d", pDataHandler->getFrameNum());
   }
+
+  if (gConnected)
+    disconnectCamera(*pDataStream);
 }
 
 void _on_new_subscriber()
@@ -295,16 +383,37 @@ void _on_subscriber_disconnected()
   RCLCPP_DEBUG(gNode->get_logger(), "Subscriber disconnected, total amount of subscribers: %d", gNumSubs);
 }
 
+// Releases the global ROS objects while the middleware is still up, otherwise their
+// destructors run during static destruction and abort the process.
+void releaseRosObjects()
+{
+  gDataMtx.lock(); // let a running publish thread finish
+  gPubCameraInfo_freq.reset();
+  gPubDepth_freq.reset();
+  gPubIntensity_freq.reset();
+  gPubStatemap_freq.reset();
+  gPubPoints_freq.reset();
+  updater.reset();
+  gPubCameraInfo.reset();
+  gPubPoints.reset();
+  gPubDepth.shutdown();
+  gPubIntensity.shutdown();
+  gPubStatemap.shutdown();
+  gDataMtx.unlock();
+  gNode.reset();
+}
+
 int main(int argc, char** argv)
 {
   rclcpp::init(argc, argv);
+  std::signal(SIGPIPE, SIG_IGN); // writing to a dead camera connection must not kill the node
   gNode = std::make_shared<rclcpp::Node>("sick_visionary_t_mini");
 
   // default parameters
-  std::string remoteDeviceIp = "192.168.1.10";
-  gFrameId                   = "camera";
+  gRemoteDeviceIp = "192.168.1.10";
+  gFrameId        = "camera";
 
-  gNode->declare_parameter<std::string>("remote_device_ip", remoteDeviceIp);
+  gNode->declare_parameter<std::string>("remote_device_ip", gRemoteDeviceIp);
   gNode->declare_parameter<std::string>("frame_id", gFrameId);
   gNode->declare_parameter<bool>("enable_depth", true);
   gNode->declare_parameter<bool>("enable_intensity", true);
@@ -312,42 +421,20 @@ int main(int argc, char** argv)
   gNode->declare_parameter<bool>("enable_points", true);
   gNode->declare_parameter<double>("desired_frequency", 15.0);
 
-  gNode->get_parameter("remote_device_ip", remoteDeviceIp);
   gNode->get_parameter("frame_id", gFrameId);
   gNode->get_parameter("enable_depth", gEnableDepth);
   gNode->get_parameter("enable_intensity", gEnableIntensity);
   gNode->get_parameter("enable_statemap", gEnableStatemap);
   gNode->get_parameter("enable_points", gEnablePoints);
+  gNode->get_parameter("remote_device_ip", gRemoteDeviceIp);
 
   std::shared_ptr<VisionaryTMiniData>  pDataHandler = std::make_shared<VisionaryTMiniData>();
   std::shared_ptr<VisionaryDataStream> pDataStream  = std::make_shared<VisionaryDataStream>(pDataHandler);
   gControl                                          = std::make_shared<VisionaryControl>();
 
-  RCLCPP_INFO(gNode->get_logger(), "Connecting to device at %s", remoteDeviceIp.c_str());
-  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, remoteDeviceIp.c_str(), 5000 /*ms*/))
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices control channel failed");
-    return -1;
-  }
-  // Tell the device to send blob data on the data channel.
-  if (!gControl->getDataStreamConfig())
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Failed to configure data stream on device");
-    return -1;
-  }
-  // To be sure the acquisition is currently stopped.
-  gControl->stopAcquisition();
+  RCLCPP_INFO(gNode->get_logger(), "Connecting to device at %s", gRemoteDeviceIp.c_str());
 
-  if (!pDataStream->open(remoteDeviceIp.c_str(), 2114u))
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices data channel failed");
-    return -1;
-  }
-
-  // TODO: add get device name and device version and print to ros info.
-  RCLCPP_INFO(gNode->get_logger(), "Connected with Visionary-T Mini");
-
-  // make me public (after init.)
+  // publishers and diagnostics exist even while the camera is unreachable
   image_transport::ImageTransport it(gNode);
   gPubCameraInfo = gNode->create_publisher<sensor_msgs::msg::CameraInfo>("camera_info", 1);
   if (gEnableDepth)
@@ -358,8 +445,6 @@ int main(int argc, char** argv)
     gPubIntensity = it.advertise("intensity", 1);
   if (gEnableStatemap)
     gPubStatemap = it.advertise("statemap", 1);
-
-  gDeviceIdent = gControl->getDeviceIdent();
 
   // diagnostics
   updater.reset(new diagnostic_updater::Updater(gNode));
@@ -401,11 +486,6 @@ int main(int argc, char** argv)
                                               diagnostic_updater::FrequencyStatusParam(&min_freq, &max_freq),
                                               diagnostic_updater::TimeStampStatusParam()));
 
-  auto timer = gNode->create_wall_timer(std::chrono::seconds(1), &diag_timer_cb);
-
-  // ROS 2 has no SubscriberStatusCallback equivalent — start streaming once.
-  gControl->startAcquisition();
-
   // start receiver thread for camera images
   boost::thread rec_thr(boost::bind(&thr_receive_frame, pDataStream, pDataHandler));
 
@@ -415,10 +495,7 @@ int main(int argc, char** argv)
   gReceive = false;
   rec_thr.join();
 
-  gControl->stopAcquisition();
-  gControl->close();
-  pDataStream->close();
-
+  releaseRosObjects();
   rclcpp::shutdown();
 
   return 0;
