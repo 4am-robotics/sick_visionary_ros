@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 
 #include <diagnostic_updater/diagnostic_updater.hpp>
 #include <diagnostic_updater/publisher.hpp>
@@ -327,6 +328,21 @@ void _on_subscriber_disconnected()
   RCLCPP_DEBUG(gNode->get_logger(), "Subscriber disconnected, total amount of subscribers: %d", gNumSubs);
 }
 
+// Returns the channel that failed, or nullptr once control and data channel are up.
+const char* connect_device(const std::string& ip, VisionaryDataStream& dataStream)
+{
+  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, ip.c_str(), 5000 /*ms*/))
+    return "control channel";
+  // Tell the device to send blob data on the data channel.
+  if (!gControl->getDataStreamConfig())
+    return "data stream configuration";
+  // To be sure the acquisition is currently stopped.
+  gControl->stopAcquisition();
+  if (!dataStream.open(ip.c_str(), 2114u))
+    return "data channel";
+  return nullptr;
+}
+
 int main(int argc, char** argv)
 {
   rclcpp::init(argc, argv);
@@ -358,24 +374,16 @@ int main(int argc, char** argv)
   gControl                                          = std::make_shared<VisionaryControl>();
 
   RCLCPP_INFO(gNode->get_logger(), "Connecting to device at %s", remoteDeviceIp.c_str());
-  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, remoteDeviceIp.c_str(), 5000 /*ms*/))
+  // Retry in this process while the device is unreachable (e.g. still booting).
+  rclcpp::Clock steadyClock(RCL_STEADY_TIME);
+  while (const char* failed = connect_device(remoteDeviceIp, *pDataStream))
   {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices control channel failed");
-    return -1;
-  }
-  // Tell the device to send blob data on the data channel.
-  if (!gControl->getDataStreamConfig())
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Failed to configure data stream on device");
-    return -1;
-  }
-  // To be sure the acquisition is currently stopped.
-  gControl->stopAcquisition();
-
-  if (!pDataStream->open(remoteDeviceIp.c_str(), 2114u))
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices data channel failed");
-    return -1;
+    RCLCPP_ERROR_THROTTLE(gNode->get_logger(), steadyClock, 30000, "Connection to device failed (%s), retrying", failed);
+    gControl->close();
+    pDataStream->close();
+    if (!rclcpp::ok())
+      return -1;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
   }
 
   // TODO: add get device name and device version and print to ros info.
