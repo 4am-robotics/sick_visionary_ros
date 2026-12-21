@@ -30,6 +30,8 @@ include_directories(
 )
 
 add_subdirectory(sick_visionary_cpp_base EXCLUDE_FROM_ALL)
+# cpp_base pins C++11; mixed with our C++17 node, its static constexpr members are defined twice
+set_target_properties(sick_visionary_cpp_base PROPERTIES CXX_STANDARD 17)
 
 add_executable(sick_visionary_t_mini_node src/visionary_t_mini.cpp)
 # sick_visionary_s_node intentionally not built in this fork.
