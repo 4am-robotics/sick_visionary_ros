@@ -21,9 +21,9 @@
 #include <diagnostic_updater/diagnostic_updater.hpp>
 #include <diagnostic_updater/publisher.hpp>
 
-#include "VisionaryControl.h"
-#include "VisionaryDataStream.h"
-#include "VisionaryTMiniData.h" // Header specific for the Time of Flight data
+#include <sick_visionary_cpp_base/VisionaryControl.h>
+#include <sick_visionary_cpp_base/VisionaryDataStream.h>
+#include <sick_visionary_cpp_base/VisionaryTMiniData.h> // Header specific for the Time of Flight data
 
 using namespace visionary;
 
@@ -331,14 +331,14 @@ void _on_subscriber_disconnected()
 // Returns the channel that failed, or nullptr once control and data channel are up.
 const char* connect_device(const std::string& ip, VisionaryDataStream& dataStream)
 {
-  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, ip.c_str(), 5000 /*ms*/))
+  if (!gControl->open(ip))
     return "control channel";
   // Tell the device to send blob data on the data channel.
   if (!gControl->getDataStreamConfig())
     return "data stream configuration";
   // To be sure the acquisition is currently stopped.
   gControl->stopAcquisition();
-  if (!dataStream.open(ip.c_str(), 2114u))
+  if (!dataStream.open(ip, 2114u))
     return "data channel";
   return nullptr;
 }
@@ -371,7 +371,7 @@ int main(int argc, char** argv)
 
   std::shared_ptr<VisionaryTMiniData>  pDataHandler = std::make_shared<VisionaryTMiniData>();
   std::shared_ptr<VisionaryDataStream> pDataStream  = std::make_shared<VisionaryDataStream>(pDataHandler);
-  gControl                                          = std::make_shared<VisionaryControl>();
+  gControl                                          = std::make_shared<VisionaryControl>(VisionaryType::eVisionaryTMini);
 
   RCLCPP_INFO(gNode->get_logger(), "Connecting to device at %s", remoteDeviceIp.c_str());
   // Retry in this process while the device is unreachable (e.g. still booting).
@@ -401,7 +401,8 @@ int main(int argc, char** argv)
   if (gEnableStatemap)
     gPubStatemap = it.advertise("statemap", 1);
 
-  gDeviceIdent = gControl->getDeviceIdent();
+  const DeviceIdent deviceIdent = gControl->getDeviceIdent();
+  gDeviceIdent                  = deviceIdent.name + " " + deviceIdent.version;
 
   // diagnostics
   updater.reset(new diagnostic_updater::Updater(gNode));

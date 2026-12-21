@@ -1,4 +1,3 @@
-[submodule "sick_visionary_cpp_shared"]
-	path = sick_visionary_cpp_shared
-	url = https://github.com/SICKAG/sick_visionary_cpp_shared.git
-	branch = main
+[submodule "sick_visionary_cpp_base"]
+	path = sick_visionary_cpp_base
+	url = https://github.com/SICKAG/sick_visionary_cpp_base.git

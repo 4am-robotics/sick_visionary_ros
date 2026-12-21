@@ -27,10 +27,9 @@ set(CMAKE_CXX_FLAGS_RELEASE "-O3")
 ### BUILD ###
 include_directories(
   include
-  sick_visionary_cpp_shared
 )
 
-add_subdirectory(sick_visionary_cpp_shared)
+add_subdirectory(sick_visionary_cpp_base EXCLUDE_FROM_ALL)
 
 add_executable(sick_visionary_t_mini_node src/visionary_t_mini.cpp)
 # sick_visionary_s_node intentionally not built in this fork.
@@ -46,7 +45,7 @@ ament_target_dependencies(sick_visionary_t_mini_node
 )
 
 target_link_libraries(sick_visionary_t_mini_node
-  sick_visionary_cpp_shared
+  sick_visionary_cpp_base::sick_visionary_cpp_base
   ${OpenCV_LIBS}
   Boost::thread
   Boost::system
