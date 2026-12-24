@@ -12,14 +12,18 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <std_msgs/msg/byte_multi_array.hpp>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <memory>
+#include <thread>
 
 #include <diagnostic_updater/diagnostic_updater.hpp>
 #include <diagnostic_updater/publisher.hpp>
 
-#include "VisionaryControl.h"
-#include "VisionaryDataStream.h"
-#include "VisionaryTMiniData.h" // Header specific for the Time of Flight data
+#include <sick_visionary_cpp_base/VisionaryControl.h>
+#include <sick_visionary_cpp_base/VisionaryDataStream.h>
+#include <sick_visionary_cpp_base/VisionaryTMiniData.h> // Header specific for the Time of Flight data
 
 using namespace visionary;
 
@@ -45,6 +49,32 @@ boost::mutex gDataMtx;
 bool         gReceive = true;
 
 int gNumSubs = 0;
+
+// Frame watchdog: the receive loop never reconnects, so without frames the node
+// exits and respawn redoes the full setup.
+double               gFrameTimeout = 2.0;      // [s], <= 0 disables the watchdog
+std::atomic<int64_t> gLastFrameNs{0};          // steady_clock, last valid frame
+std::atomic<bool>    gWatchdogExpired{false};
+
+int64_t steadyNowNs()
+{
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+    .count();
+}
+
+void frame_watchdog_cb()
+{
+  const double sinceLastFrame = (steadyNowNs() - gLastFrameNs.load()) * 1e-9;
+  if (sinceLastFrame <= gFrameTimeout || gWatchdogExpired.exchange(true))
+  {
+    return;
+  }
+  RCLCPP_FATAL(gNode->get_logger(),
+               "No frame received from device for %.1f s (frame_timeout %.1f s), exiting so the node can be respawned",
+               sinceLastFrame,
+               gFrameTimeout);
+  rclcpp::shutdown();
+}
 
 void diag_timer_cb()
 {
@@ -268,8 +298,11 @@ void thr_receive_frame(std::shared_ptr<VisionaryDataStream> pDataStream,
   {
     if (!pDataStream->getNextFrame())
     {
+      RCLCPP_WARN_THROTTLE(
+        gNode->get_logger(), *gNode->get_clock(), 1000, "Failed to receive a valid frame from the device");
       continue; // No valid frame received
     }
+    gLastFrameNs = steadyNowNs();
     if (gDataMtx.try_lock())
     {
       gDataHandler = pDataHandler;
@@ -295,6 +328,21 @@ void _on_subscriber_disconnected()
   RCLCPP_DEBUG(gNode->get_logger(), "Subscriber disconnected, total amount of subscribers: %d", gNumSubs);
 }
 
+// Returns the channel that failed, or nullptr once control and data channel are up.
+const char* connect_device(const std::string& ip, VisionaryDataStream& dataStream)
+{
+  if (!gControl->open(ip))
+    return "control channel";
+  // Tell the device to send blob data on the data channel.
+  if (!gControl->getDataStreamConfig())
+    return "data stream configuration";
+  // To be sure the acquisition is currently stopped.
+  gControl->stopAcquisition();
+  if (!dataStream.open(ip, 2114u))
+    return "data channel";
+  return nullptr;
+}
+
 int main(int argc, char** argv)
 {
   rclcpp::init(argc, argv);
@@ -311,6 +359,7 @@ int main(int argc, char** argv)
   gNode->declare_parameter<bool>("enable_statemap", true);
   gNode->declare_parameter<bool>("enable_points", true);
   gNode->declare_parameter<double>("desired_frequency", 15.0);
+  gNode->declare_parameter<double>("frame_timeout", gFrameTimeout);
 
   gNode->get_parameter("remote_device_ip", remoteDeviceIp);
   gNode->get_parameter("frame_id", gFrameId);
@@ -318,30 +367,23 @@ int main(int argc, char** argv)
   gNode->get_parameter("enable_intensity", gEnableIntensity);
   gNode->get_parameter("enable_statemap", gEnableStatemap);
   gNode->get_parameter("enable_points", gEnablePoints);
+  gNode->get_parameter("frame_timeout", gFrameTimeout);
 
   std::shared_ptr<VisionaryTMiniData>  pDataHandler = std::make_shared<VisionaryTMiniData>();
   std::shared_ptr<VisionaryDataStream> pDataStream  = std::make_shared<VisionaryDataStream>(pDataHandler);
-  gControl                                          = std::make_shared<VisionaryControl>();
+  gControl                                          = std::make_shared<VisionaryControl>(VisionaryType::eVisionaryTMini);
 
   RCLCPP_INFO(gNode->get_logger(), "Connecting to device at %s", remoteDeviceIp.c_str());
-  if (!gControl->open(VisionaryControl::ProtocolType::COLA_2, remoteDeviceIp.c_str(), 5000 /*ms*/))
+  // Retry in this process while the device is unreachable (e.g. still booting).
+  rclcpp::Clock steadyClock(RCL_STEADY_TIME);
+  while (const char* failed = connect_device(remoteDeviceIp, *pDataStream))
   {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices control channel failed");
-    return -1;
-  }
-  // Tell the device to send blob data on the data channel.
-  if (!gControl->getDataStreamConfig())
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Failed to configure data stream on device");
-    return -1;
-  }
-  // To be sure the acquisition is currently stopped.
-  gControl->stopAcquisition();
-
-  if (!pDataStream->open(remoteDeviceIp.c_str(), 2114u))
-  {
-    RCLCPP_ERROR(gNode->get_logger(), "Connection with devices data channel failed");
-    return -1;
+    RCLCPP_ERROR_THROTTLE(gNode->get_logger(), steadyClock, 30000, "Connection to device failed (%s), retrying", failed);
+    gControl->close();
+    pDataStream->close();
+    if (!rclcpp::ok())
+      return -1;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
   }
 
   // TODO: add get device name and device version and print to ros info.
@@ -359,7 +401,8 @@ int main(int argc, char** argv)
   if (gEnableStatemap)
     gPubStatemap = it.advertise("statemap", 1);
 
-  gDeviceIdent = gControl->getDeviceIdent();
+  const DeviceIdent deviceIdent = gControl->getDeviceIdent();
+  gDeviceIdent                  = deviceIdent.name + " " + deviceIdent.version;
 
   // diagnostics
   updater.reset(new diagnostic_updater::Updater(gNode));
@@ -406,11 +449,24 @@ int main(int argc, char** argv)
   // ROS 2 has no SubscriberStatusCallback equivalent — start streaming once.
   gControl->startAcquisition();
 
+  rclcpp::TimerBase::SharedPtr watchdogTimer;
+  if (gFrameTimeout > 0.0)
+  {
+    gLastFrameNs  = steadyNowNs();
+    watchdogTimer = gNode->create_wall_timer(std::chrono::milliseconds(100), &frame_watchdog_cb);
+  }
+
   // start receiver thread for camera images
   boost::thread rec_thr(boost::bind(&thr_receive_frame, pDataStream, pDataHandler));
 
   // wait til end of exec.
   rclcpp::spin(gNode);
+
+  if (gWatchdogExpired)
+  {
+    // Skip the cleanup below: with the device gone it can block on socket timeouts.
+    std::_Exit(EXIT_FAILURE);
+  }
 
   gReceive = false;
   rec_thr.join();

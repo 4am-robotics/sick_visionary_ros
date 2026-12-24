@@ -175,6 +175,11 @@ The launch file starts the respective ROS Node and provides it with the necessar
   Sets the desired frequency in the diagnostics-topic.
   Min and max frequencies are derived from it (double, default: 15.0)
 
+- `frame_timeout:`
+  The node exits with an error if no frame was received from the device for this many seconds,
+  e.g. after the device lost power. Start the node with respawn enabled so it reconnects and
+  restarts the acquisition. 0 disables the check. (double, default: 2.0)
+
 ## Nodes
 
 ### sick_visionary_s_node

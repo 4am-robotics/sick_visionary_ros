@@ -13,6 +13,8 @@ def generate_launch_description():
         DeclareLaunchArgument("enable_statemap", default_value="true"),
         DeclareLaunchArgument("enable_points", default_value="true"),
         DeclareLaunchArgument("desired_frequency", default_value="15.0"),
+        DeclareLaunchArgument("frame_timeout", default_value="2.0"),
+        DeclareLaunchArgument("respawn", default_value="true"),
         DeclareLaunchArgument("namespace", default_value=""),
         DeclareLaunchArgument("node_name", default_value="sick_visionary_t_mini"),
     ]
@@ -23,6 +25,8 @@ def generate_launch_description():
         name=LaunchConfiguration("node_name"),
         namespace=LaunchConfiguration("namespace"),
         output="screen",
+        respawn=LaunchConfiguration("respawn"),
+        respawn_delay=1.0,
         parameters=[
             {
                 "remote_device_ip": LaunchConfiguration("remote_device_ip"),
@@ -32,6 +36,7 @@ def generate_launch_description():
                 "enable_statemap": LaunchConfiguration("enable_statemap"),
                 "enable_points": LaunchConfiguration("enable_points"),
                 "desired_frequency": LaunchConfiguration("desired_frequency"),
+                "frame_timeout": LaunchConfiguration("frame_timeout"),
             }
         ],
     )
